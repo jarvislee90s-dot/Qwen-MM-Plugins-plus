@@ -1,0 +1,147 @@
+"""Data plane (8787): three inbound protocol routes; control plane (8788): /status."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import time
+
+import httpx
+
+from .cache import DescriptionCache
+from .config import ProxyConfig, RelayConfig, load_config
+from .ir import (
+    detect_protocol,
+    parse_anthropic,
+    parse_chat,
+    parse_responses,
+    serialize_anthropic,
+    serialize_chat,
+    serialize_responses,
+)
+from .logging_util import log_json
+from .pipeline import Pipeline
+from .vlm import VLMClient
+
+_PARSERS = {"anthropic": parse_anthropic, "responses": parse_responses, "chat": parse_chat}
+_SERIALIZERS = {"anthropic": serialize_anthropic, "responses": serialize_responses, "chat": serialize_chat}
+_PROTO_BY_PATH = {"/v1/messages": "anthropic", "/v1/responses": "responses", "/v1/chat/completions": "chat"}
+
+
+def _select_relay(cfg: ProxyConfig, inbound_proto: str) -> RelayConfig:
+    for relay in cfg.relays:
+        if relay.protocol == inbound_proto:
+            return relay
+    return RelayConfig(name="default", protocol=inbound_proto, base_url="", api_key="")
+
+
+def _upstream_url(cfg: RelayConfig, path: str) -> str:
+    """Build the upstream URL, tolerating base_url with or without a trailing /v1."""
+    base = cfg.base_url.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[: -len("/v1")]
+    return base + "/v1" + path
+
+
+def _forward(cfg: RelayConfig, body: dict, stream: bool):
+    headers = {}
+    if cfg.api_key:
+        if cfg.protocol == "anthropic":
+            headers = {"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01"}
+        else:
+            headers = {"Authorization": f"Bearer {cfg.api_key}"}
+    path = (
+        "/chat/completions" if cfg.protocol == "chat" else "/messages" if cfg.protocol == "anthropic" else "/responses"
+    )
+    with httpx.Client(timeout=300.0) as client:
+        resp = client.post(_upstream_url(cfg, path), json=body, headers=headers)
+        return resp.status_code, resp.text
+
+
+class ProxyHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):  # 走自定义日志
+        pass
+
+    def setup(self):
+        super().setup()
+        self._cfg: ProxyConfig = self.server.cfg  # type: ignore[attr-defined]
+        self._pipeline: Pipeline = self.server.pipeline  # type: ignore[attr-defined]
+
+    def do_POST(self):
+        length = int(self.headers.get("content-length", 0))
+        raw = self.rfile.read(length)
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            self._json_error(400, "invalid json")
+            return
+        proto = _PROTO_BY_PATH.get(self.path)
+        if proto is None:
+            try:
+                proto = detect_protocol(self.path, body)
+            except ValueError as exc:
+                self._json_error(400, str(exc))
+                return
+        started = time.time()
+        try:
+            ir = _PARSERS[proto](body)
+            result = self._pipeline.process(ir, self._cfg)
+            relay = _select_relay(self._cfg, proto)
+            out_body = _SERIALIZERS[proto](result.ir)
+            status, text = _forward(relay, out_body, ir.stream)
+            log_json(
+                {
+                    "event": "proxy_request",
+                    "proto": proto,
+                    "model": ir.model,
+                    "stripped": result.stripped,
+                    "injected": result.injected,
+                    "fail_open": result.fail_open,
+                    "upstream_status": status,
+                    "duration_ms": int((time.time() - started) * 1000),
+                }
+            )
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(text)))
+            self.end_headers()
+            self.wfile.write(text.encode())
+        except Exception as exc:  # noqa: BLE001 - fail-open: never worse than no proxy
+            log_json({"event": "proxy_error", "proto": proto, "error": repr(exc)})
+            self._json_error(502, "proxy internal error (fail-open)")
+
+    def do_GET(self):
+        if self.path.startswith("/status"):
+            payload = json.dumps(
+                {"ok": True, "relays": len(self._cfg.relays), "vlm_model": self._cfg.vlm.model}
+            ).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def _json_error(self, status: int, message: str) -> None:
+        payload = json.dumps({"error": message}).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def run_server(cfg: ProxyConfig | None = None, handler_cls=ProxyHandler):
+    """Build the ThreadingHTTPServer with cfg + pipeline attached; caller calls serve_forever()."""
+    cfg = cfg or load_config()
+    vlm = VLMClient(cfg.vlm)
+    cache = DescriptionCache()
+    pipeline = Pipeline(vlm, cache)
+    server = http.server.ThreadingHTTPServer((cfg.bind_host, cfg.bind_port), handler_cls)
+    server.cfg = cfg  # type: ignore[attr-defined]
+    server.pipeline = pipeline  # type: ignore[attr-defined]
+    return server
