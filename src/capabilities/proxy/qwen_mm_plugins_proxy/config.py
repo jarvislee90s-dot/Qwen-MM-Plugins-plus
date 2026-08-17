@@ -96,6 +96,6 @@ def load_config(path: str | None = None) -> ProxyConfig:
     try:
         with open(path, encoding="utf-8") as f:
             cfg = ProxyConfig.from_dict(json.load(f))
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError, AttributeError):
         cfg = default_config()
     return _apply_env(cfg)

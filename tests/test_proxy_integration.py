@@ -4,49 +4,14 @@ from __future__ import annotations
 
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
+from conftest import RecordingUpstream
 from qwen_mm_plugins_proxy.cache import DescriptionCache
 from qwen_mm_plugins_proxy.config import ProxyConfig, RelayConfig, VLMConfig
 from qwen_mm_plugins_proxy.pipeline import Pipeline
 from qwen_mm_plugins_proxy.server import run_server
-
-
-class RecordingUpstream:
-    """Mock upstream that records every body it receives."""
-
-    def __init__(self):
-        self.received: list[dict] = []
-        self._srv = None
-        self.port = None
-
-    def start(self):
-        up = self
-
-        class H(BaseHTTPRequestHandler):
-            def do_POST(self):
-                length = int(self.headers.get("content-length", 0))
-                body = json.loads(self.rfile.read(length))
-                up.received.append(body)
-                payload = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
-                self.send_response(200)
-                self.send_header("content-type", "application/json")
-                self.send_header("content-length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, *a):
-                pass
-
-        self._srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
-        self.port = self._srv.server_address[1]
-        threading.Thread(target=self._srv.serve_forever, daemon=True).start()
-        return self
-
-    def stop(self):
-        self._srv.shutdown()
 
 
 class FakeVLM:
@@ -63,6 +28,7 @@ def stack():
     # Three relays so _select_relay can match every inbound protocol;
     # all point at the same mock upstream.
     cfg = ProxyConfig(
+        bind_port=0,  # ephemeral: avoid colliding with the default 8787 (or another test run)
         relays=[
             RelayConfig(name="anth", protocol="anthropic", base_url=base),
             RelayConfig(name="resp", protocol="responses", base_url=base),
@@ -81,7 +47,8 @@ def stack():
 
 
 def _post(port, path, body):
-    return httpx.post(f"http://127.0.0.1:{port}{path}", json=body, timeout=10)
+    # 绕过宿主系统代理：localhost 测试服务器不能被透明代理劫持成 502
+    return httpx.Client(trust_env=False).post(f"http://127.0.0.1:{port}{path}", json=body, timeout=10)
 
 
 def test_anthropic_inbound_image_replaced(stack):

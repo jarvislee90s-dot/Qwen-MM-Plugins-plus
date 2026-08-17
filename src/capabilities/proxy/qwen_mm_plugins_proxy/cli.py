@@ -111,8 +111,12 @@ def cmd_test_image(args, cfg) -> int:
     media = mimetypes.guess_type(args.path)[0] or "image/png"
     client = VLMClient(cfg.vlm)
     img = ImageBlock(base64=data, media_type=media)
-    t1 = client.describe(img, tier=1)
-    t2 = client.describe(img, question=args.question, tier=2) if args.question else t1
+    try:
+        t1 = client.describe(img, tier=1)
+        t2 = client.describe(img, question=args.question, tier=2) if args.question else t1
+    except Exception as exc:
+        print(f"VLM error: {exc}")
+        return 1
     print("Tier1 (全面):\n" + t1 + "\n\nTier2 (聚焦):\n" + t2)
     return 0
 

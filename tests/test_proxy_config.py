@@ -39,6 +39,14 @@ def test_missing_config_file_uses_defaults(tmp_path: Path):
     assert cfg.bind_port == 8787
 
 
+def test_malformed_config_falls_back_to_defaults(tmp_path: Path):
+    """I2: malformed data (bad types) must not crash; fall back to defaults."""
+    cfg_path = tmp_path / "proxy.json"
+    cfg_path.write_text(json.dumps({"server": {"bind_port": "not-a-number"}, "relays": "not-a-list"}))
+    cfg = load_config(str(cfg_path))
+    assert cfg.bind_port == 8787  # default
+
+
 def test_proxy_manifests_are_standalone_non_mcp():
     """proxy ships harness manifests as a non-MCP server: empty skills, no MCP launch spec."""
     cap_dir = Path(__file__).resolve().parents[1] / "src" / "capabilities" / "proxy"

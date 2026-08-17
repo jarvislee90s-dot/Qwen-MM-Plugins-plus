@@ -178,3 +178,23 @@ def test_main_dispatch_logs(tmp_path):
 
             mock_cfg.return_value = ProxyConfig()
             assert main(["logs"]) == 1
+
+
+# ── cmd_test_image VLM error handling ──────────────────────────────────────
+
+
+def test_cmd_test_image_vlm_error(tmp_path):
+    """I6: VLM errors should be caught and reported cleanly, not traceback."""
+    from qwen_mm_plugins_proxy.cli import cmd_test_image
+    from qwen_mm_plugins_proxy.config import ProxyConfig
+
+    img_file = tmp_path / "test.png"
+    img_file.write_bytes(b"\x89PNG")
+    cfg = ProxyConfig()
+    args = parse_args(["test-image", str(img_file)])
+    with patch("qwen_mm_plugins_proxy.vlm.VLMClient") as mock_cls:
+        mock_client = mock_cls.return_value
+        from qwen_mm_plugins_proxy.vlm import VLMError
+
+        mock_client.describe.side_effect = VLMError("TIMEOUT", "timed out")
+        assert cmd_test_image(args, cfg) == 1

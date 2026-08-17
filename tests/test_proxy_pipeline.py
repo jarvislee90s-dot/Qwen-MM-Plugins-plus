@@ -223,6 +223,62 @@ def test_text_embedded_data_url_replaced_no_base64_residue():
     assert "一只橘猫" in all_text
 
 
+def test_current_round_uses_tier2_with_question():
+    """spec §5.4：当前轮带用户问题时调 Tier2 聚焦（question 传入、tier=2）。"""
+
+    class TierVLM:
+        def __init__(self):
+            self.calls = []
+
+        def describe(self, image, question=None, tier=1):
+            self.calls.append((tier, question))
+            return "desc"
+
+    vlm = TierVLM()
+    pipe = Pipeline(vlm, DescriptionCache())
+    ir = parse_chat(
+        {
+            "model": "deepseek-v4-pro",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "红字说了什么"},
+                        {"type": "image_url", "image_url": {"url": DATA_URL_A}},
+                    ],
+                }
+            ],
+        }
+    )
+    pipe.process(ir, ProxyConfig())
+    assert vlm.calls == [(2, "红字说了什么")]
+
+
+def test_current_round_without_question_uses_tier1():
+    """spec §5.4：当前轮无用户文本问题 -> Tier1 全面描述（question=None）。"""
+
+    class TierVLM:
+        def __init__(self):
+            self.calls = []
+
+        def describe(self, image, question=None, tier=1):
+            self.calls.append((tier, question))
+            return "desc"
+
+    vlm = TierVLM()
+    pipe = Pipeline(vlm, DescriptionCache())
+    ir = parse_chat(
+        {
+            "model": "deepseek-v4-pro",
+            "messages": [
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": DATA_URL_A}}]},
+            ],
+        }
+    )
+    pipe.process(ir, ProxyConfig())
+    assert vlm.calls == [(1, None)]
+
+
 def test_deep_history_cache_hit_injected_miss_stripped():
     urls = [f"data:image/png;base64,{base64.b64encode(bytes([i])).decode()}" for i in range(12)]
     cache = DescriptionCache()

@@ -28,7 +28,13 @@ _SERIALIZERS = {"anthropic": serialize_anthropic, "responses": serialize_respons
 _PROTO_BY_PATH = {"/v1/messages": "anthropic", "/v1/responses": "responses", "/v1/chat/completions": "chat"}
 
 
-def _select_relay(cfg: ProxyConfig, inbound_proto: str) -> RelayConfig:
+def _select_relay(cfg: ProxyConfig, inbound_proto: str, model: str = "") -> RelayConfig:
+    """按 spec §6.3 选 relay：先 (model, protocol) 匹配，再仅 protocol，最后默认 relay。"""
+    import fnmatch
+
+    for relay in cfg.relays:
+        if relay.protocol == inbound_proto and any(fnmatch.fnmatch(model, p) for p in relay.models):
+            return relay
     for relay in cfg.relays:
         if relay.protocol == inbound_proto:
             return relay
@@ -43,6 +49,17 @@ def _upstream_url(cfg: RelayConfig, path: str) -> str:
     return base + "/v1" + path
 
 
+def _is_loopback(url: str) -> bool:
+    """True when the URL host is a loopback address (127.0.0.1 / localhost / ::1)."""
+    try:
+        from urllib.parse import urlparse
+
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("localhost", "::1") or host.startswith("127.") or host == "0.0.0.0"
+
+
 def _forward(cfg: RelayConfig, body: dict, stream: bool):
     headers = {}
     if cfg.api_key:
@@ -53,7 +70,10 @@ def _forward(cfg: RelayConfig, body: dict, stream: bool):
     path = (
         "/chat/completions" if cfg.protocol == "chat" else "/messages" if cfg.protocol == "anthropic" else "/responses"
     )
-    with httpx.Client(timeout=300.0) as client:
+    # 回环地址直连（绕过宿主系统代理，否则 127.0.0.1 上游会被透明代理劫持成 502）；
+    # 远程 upstream 仍走系统代理。
+    trust_env = not _is_loopback(cfg.base_url)
+    with httpx.Client(timeout=300.0, trust_env=trust_env) as client:
         resp = client.post(_upstream_url(cfg, path), json=body, headers=headers)
         return resp.status_code, resp.text
 
@@ -88,7 +108,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         try:
             ir = _PARSERS[proto](body)
             result = self._pipeline.process(ir, self._cfg)
-            relay = _select_relay(self._cfg, proto)
+            relay = _select_relay(self._cfg, proto, ir.model)
             out_body = _SERIALIZERS[proto](result.ir)
             status, text = _forward(relay, out_body, ir.stream)
             log_json(

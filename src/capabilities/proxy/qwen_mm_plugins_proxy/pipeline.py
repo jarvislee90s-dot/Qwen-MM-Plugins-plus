@@ -86,9 +86,10 @@ class Pipeline:
             else:
                 deep_targets.extend(targets)
 
-        # 当前轮不限量：全部同步描述并注入
+        # 当前轮不限量：全部同步描述并注入；有用户问题则用 Tier2 聚焦（spec §5.4）
+        question = self._current_question(ir)
         for target in current_targets:
-            outcome = self._handle_one(target, result, current_turn=True)
+            outcome = self._handle_one(target, result, question)
             if outcome == "stripped":
                 result.stripped += 1
 
@@ -96,10 +97,10 @@ class Pipeline:
         quota = max(int(budget), 1)
         for target in golden_targets:
             if self.cache.get(target.key, None) is not None:
-                self._handle_one(target, result, current_turn=False)
+                self._handle_one(target, result)
             elif quota > 0:
                 quota -= 1
-                outcome = self._handle_one(target, result, current_turn=False)
+                outcome = self._handle_one(target, result)
                 if outcome == "stripped":
                     result.stripped += 1
             else:
@@ -109,24 +110,26 @@ class Pipeline:
         # 深层历史：只注入缓存命中；未命中直接剥离（Phase 2 后台缓存二阶段）
         for target in deep_targets:
             if self.cache.get(target.key, None) is not None:
-                self._handle_one(target, result, current_turn=False)
+                self._handle_one(target, result)
             else:
                 self._strip_target(target, "深层历史未缓存，图片未处理")
                 result.stripped += 1
 
         return result
 
-    def _handle_one(self, target: _ImageTarget, result: ProcessResult, current_turn: bool) -> str:
+    def _handle_one(self, target: _ImageTarget, result: ProcessResult, question: str | None = None) -> str:
+        # spec §5.4：当前轮带用户问题时用 Tier2 聚焦（URL+问题缓存键），否则 Tier1。
         key = target.key
-        cached = self.cache.get(key, None)
+        cached = self.cache.get(key, question)
         if cached is not None:
             self._inject(target, cached, result)
             return "injected"
         try:
             with self.semaphore:
-                desc = self.vlm.describe(target.image, tier=1)
+                tier = 2 if question else 1
+                desc = self.vlm.describe(target.image, question=question, tier=tier)
                 result.vlm_calls += 1
-            self.cache.put(key, None, desc)
+            self.cache.put(key, question, desc)
         except Exception as exc:  # noqa: BLE001 - fail-open on ANY VLM failure
             self._strip_target(target, self._fail_open_text(exc))
             result.fail_open = getattr(exc, "reason", "VLM_FAILED")
@@ -137,7 +140,7 @@ class Pipeline:
     @staticmethod
     def _fail_open_text(exc: Exception) -> str:
         reason = getattr(exc, "reason", type(exc).__name__)
-        return f"[图片已省略] 看不到图：视觉模型调用失败（{reason}），请更换多模态模型或检查 VLM 配置，不要编造内容。"
+        return f"看不到图：视觉模型调用失败（{reason}），请更换多模态模型或检查 VLM 配置，不要编造内容。"
 
     @staticmethod
     def _inject(target: _ImageTarget, desc: str, result: ProcessResult) -> None:
@@ -177,20 +180,31 @@ class Pipeline:
         return None
 
     @staticmethod
+    def _current_question(ir: IRRequest, limit: int = 200) -> str | None:
+        """当前轮用户消息的纯文本（截断）作为 Tier2 聚焦问题；无文本返回 None。"""
+        msg = Pipeline._current_turn(ir)
+        if msg is None or msg.role != "user":
+            return None
+        text = "".join(b.text or "" for b in msg.content if b.type == "text").strip()
+        if not text:
+            return None
+        return text[:limit] if len(text) > limit else text
+
+    @staticmethod
     def _collect_message_targets(msg: Message) -> list[_ImageTarget]:
         """抽取单条消息的图片目标：结构化块（含嵌套 tool_result）与文本内嵌 data URL。"""
         block_targets: list[_ImageTarget] = []
-        block_by_url: dict[str, tuple[int, ...]] = {}
+        target_by_url: dict[str, _ImageTarget] = {}
         embedded: list[tuple[tuple[int, ...], str]] = []
 
         def walk(blocks: list[ContentBlock], prefix: tuple[int, ...]) -> None:
             for i, block in enumerate(blocks):
                 path = prefix + (i,)
                 if block.type == "image" and block.image:
-                    url = block.image.url or ""
-                    block_targets.append(_ImageTarget(msg=msg, image=block.image, path=path))
-                    if url:
-                        block_by_url.setdefault(url, path)
+                    target = _ImageTarget(msg=msg, image=block.image, path=path)
+                    block_targets.append(target)
+                    if block.image.url:
+                        target_by_url.setdefault(block.image.url, target)
                 elif block.type == "text" and block.text:
                     for url in extract_data_urls(block.text):
                         embedded.append((path, url))
@@ -202,12 +216,9 @@ class Pipeline:
         # IR 解析器会把文本内嵌 data URL 同时拆成 image 块；同一 URL 两种形态只算一张图，
         # 描述注入到图片块，文本里的 URL 仅替换为短标记，避免重复注入。
         for path, url in embedded:
-            block_path = block_by_url.get(url)
-            if block_path is not None:
-                for target in block_targets:
-                    if target.path == block_path:
-                        target.cleanup.append((path, url))
-                        break
+            existing = target_by_url.get(url)
+            if existing is not None:
+                existing.cleanup.append((path, url))
             else:
                 block_targets.append(_ImageTarget(msg=msg, image=ImageBlock(url=url), path=path, data_url=url))
 
